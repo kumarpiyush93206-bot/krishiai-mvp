@@ -7,6 +7,27 @@ from fastapi import FastAPI, File, Form, UploadFile, HTTPException
 from PIL import Image
 
 app = FastAPI(title='KrishiAI AI Service', version='0.1.0-demo')
+FACE_DETECTOR = cv2.CascadeClassifier(cv2.data.haarcascades + 'haarcascade_frontalface_default.xml')
+if FACE_DETECTOR.empty():
+    raise RuntimeError('OpenCV frontal-face detector could not be loaded.')
+
+
+def has_leaf_like_shape(mask: np.ndarray) -> bool:
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    min_area = mask.shape[0] * mask.shape[1] * 0.02
+    for contour in contours:
+        area = cv2.contourArea(contour)
+        if area < min_area:
+            continue
+        rect_width, rect_height = cv2.minAreaRect(contour)[1]
+        if min(rect_width, rect_height) == 0:
+            continue
+        aspect_ratio = max(rect_width, rect_height) / min(rect_width, rect_height)
+        hull_area = cv2.contourArea(cv2.convexHull(contour))
+        solidity = area / hull_area if hull_area else 0
+        if 1.2 <= aspect_ratio <= 8 and 0.45 <= solidity < 0.995:
+            return True
+    return False
 
 
 class PredictionResult(dict):
@@ -104,6 +125,19 @@ def quality_check(raw: bytes) -> dict:
     brightness = float(np.mean(gray))
     if width < 224 or height < 224 or blur < 20 or brightness < 25 or brightness > 245:
         return {'acceptable': False, 'message': 'Please upload a clearer crop image.'}
+    faces = FACE_DETECTOR.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=5, minSize=(40, 40))
+    if len(faces):
+        return {'acceptable': False, 'message': 'Please upload a close-up photo of a supported crop leaf, not a person.'}
+    hsv = cv2.cvtColor(decoded, cv2.COLOR_BGR2HSV)
+    green = cv2.inRange(hsv, np.array([25, 35, 25]), np.array([100, 255, 255]))
+    yellow_or_brown_leaf_colors = cv2.inRange(hsv, np.array([8, 45, 25]), np.array([35, 255, 255]))
+    leaf_colors = cv2.bitwise_or(green, yellow_or_brown_leaf_colors)
+    leaf_colors = cv2.morphologyEx(leaf_colors, cv2.MORPH_OPEN, np.ones((3, 3), dtype=np.uint8))
+    crop_color_pixels = cv2.countNonZero(leaf_colors)
+    if crop_color_pixels / (width * height) < 0.05:
+        return {'acceptable': False, 'message': 'Please upload a close, clear photo of a supported crop leaf.'}
+    if not has_leaf_like_shape(leaf_colors):
+        return {'acceptable': False, 'message': 'Please upload a close-up where a supported crop leaf is clearly visible.'}
     return {'acceptable': True, 'width': width, 'height': height, 'blurScore': round(blur, 2), 'brightness': round(brightness, 2)}
 
 @app.get('/health')

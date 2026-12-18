@@ -169,35 +169,35 @@ function normalizePrediction(raw = {}, fallbackType = 'PRODUCTION') {
   };
 }
 
+class PredictionServiceError extends Error {
+  constructor(statusCode, message) {
+    super(message);
+    this.statusCode = statusCode;
+  }
+}
+
 async function predict(buffer, crop) {
   const form = new FormData(); form.append('crop', crop); form.append('image', new Blob([buffer], { type: 'image/jpeg' }), 'crop.jpg');
+  let response;
   try {
-    const response = await fetch(`${process.env.AI_SERVICE_URL || 'http://127.0.0.1:8000'}/predict`, { method: 'POST', body: form });
-    if (response.ok) {
-      const result = await response.json();
-      return normalizePrediction(result, 'PRODUCTION');
+    response = await fetch(`${process.env.AI_SERVICE_URL || 'http://127.0.0.1:8000'}/predict`, { method: 'POST', body: form });
+  } catch (error) {
+    if (error instanceof TypeError) {
+      throw new PredictionServiceError(503, 'AI prediction service is unavailable. Please try again later.');
     }
-  } catch { /* service can be started independently */ }
+    throw error;
+  }
 
-  const digest = crypto.createHash('sha256').update(buffer).digest();
-  const diseaseLabels = {
-    Tomato: ['Early Blight', 'Leaf Mold', 'Septoria Leaf Spot', 'Bacterial Spot', 'Fusarium Wilt'],
-    Wheat: ['Leaf Rust', 'Stripe Rust', 'Powdery Mildew', 'Septoria Blotch'],
-    Chilli: ['Anthracnose', 'Powdery Mildew', 'Bacterial Leaf Spot', 'Bacterial Wilt'],
-  };
-  const diseaseSignal = (digest[0] + digest[1]) / 510;
-  const candidates = diseaseLabels[crop] || ['Crop stress'];
-  const prediction = diseaseSignal >= 0.5 ? candidates[digest[2] % candidates.length] : 'Healthy';
-  const confidence = Number((0.54 + Math.abs(diseaseSignal - 0.5) * 0.36).toFixed(2));
-  const alternate = prediction === 'Healthy' ? candidates[digest[2] % candidates.length] : 'Healthy';
-  return normalizePrediction({
-    prediction,
-    confidence,
-    top_predictions: [{ label: prediction, confidence }, { label: alternate, confidence: Number((1 - confidence).toFixed(2)) }],
-    model_type: 'DEMO_HEURISTIC_FALLBACK',
-    adapter: 'DEMO',
-    quality: { acceptable: true },
-  }, 'DEMO_HEURISTIC_FALLBACK');
+  if (!response.ok) {
+    let message = `AI service rejected the image (HTTP ${response.status}).`;
+    if (response.headers.get('content-type')?.includes('application/json')) {
+      const error = await response.json();
+      message = error.detail || message;
+    }
+    throw new PredictionServiceError(response.status >= 500 ? 503 : response.status, message);
+  }
+
+  return normalizePrediction(await response.json(), 'PRODUCTION');
 }
 
 app.get('/api/health', (_req, res) => res.json({ ok: true, service: 'KrishiAI API', mode: process.env.MONGO_URI ? 'mongo-configured' : 'demo-memory' }));
@@ -220,5 +220,13 @@ app.get('/api/hotspots', auth, roles('officer'), (_req, res) => { const points =
 app.get('/api/dashboard/farmer', auth, roles('farmer'), (req, res) => { const reports = memory.reports.filter(item => item.farmerId === req.user.id); res.json({ reports, fields: memory.fields.filter(item => item.farmerId === req.user.id), pendingReviews: reports.filter(item => item.status === 'expert_review').length }); });
 app.get('/api/dashboard/expert', auth, roles('expert'), (_req, res) => res.json({ pending: memory.cases.filter(item => item.status === 'pending').length, validated: memory.cases.filter(item => item.status === 'validated').length }));
 app.get('/api/dashboard/officer', auth, roles('officer'), (_req, res) => { const counts = {}; memory.reports.forEach(report => { counts[report.prediction.prediction] = (counts[report.prediction.prediction] || 0) + 1; }); res.json({ totalReports: memory.reports.length, highRisk: memory.reports.filter(item => item.risk.level === 'HIGH').length, problemCounts: counts, recentReports: memory.reports.slice(-8).reverse(), hotspots: memory.reports.map(report => ({ latitude: report.latitude, longitude: report.longitude, crop: report.crop, risk: report.risk.level })) }); });
+
+app.use((error, _req, res, next) => {
+  if (res.headersSent) return next(error);
+  if (error instanceof PredictionServiceError) {
+    return res.status(error.statusCode).json({ message: error.message });
+  }
+  return next(error);
+});
 
 connectMongo().finally(() => app.listen(PORT, () => console.log(`KrishiAI API listening on http://localhost:${PORT}`)));

@@ -24,4 +24,4 @@ Demo accounts are seeded automatically on startup when using the in-memory adapt
 - expert@demo.krishiai / Demo@123
 - officer@demo.krishiai / Demo@123
 
-The AI service currently uses a clearly marked development adapter. It performs image quality validation and returns a deterministic demo prediction; replace `DemoModel` with a trained PyTorch/TensorFlow implementation behind the same `AIModel.predict` interface.
+The AI service currently uses a clearly marked development adapter. It rejects detected frontal faces and requires crop-like colors plus a visible elongated leaf-like shape; these checks are heuristic, not a semantic leaf detector, and the demo prediction is not reliable for diagnosis. Replace `DemoModel` with a trained PyTorch/TensorFlow implementation behind the same `AIModel.predict` interface.
